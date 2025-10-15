@@ -4,9 +4,13 @@ Real-time PPE compliance monitoring that fuses **object detection (PPE)** with *
 Works on webcam or video files, overlays a clean HUD, and can log per-frame events for later analysis.
 
 > **TL;DR** → Plug camera/video in → YOLOv8 (PPE + Pose) → rule engine → annotated video & JSON/CSV events.
+---
+## Final Demo(screen recording)
+
+https://github.com/user-attachments/assets/9ad9aadb-61d8-44b6-8bed-76c9976d09ea
 
 ---
-## Demo(screen recording)
+## Prototype Demo(screen recording)
 
 https://github.com/user-attachments/assets/cfacd6e7-adf3-48ca-b863-fad9ba254547
 
