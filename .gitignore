@@ -1,9 +1,10 @@
 anaconda_projects/
 Presentation/
 
-# User request: do not version PDF / Markdown / Office decks
+# User request: do not version PDF / Markdown / Office decks (except root README)
 *.pdf
 *.md
+!README.md
 *.pptx
 
 # Anaconda environments
