@@ -1,106 +1,113 @@
+"""
+Webcam pipeline: PoseVision Edge (PPE + pose + tripwire + VPAP).
+
+Frames stay in RAM except optional explicit ``--save-video`` export.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
 import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 import cv2
-import math
-from ultralytics import YOLO
-import yaml
 
-# ---------------- Helper Functions ----------------
-def euclidean(p1, p2):
-    return math.sqrt((p1[0]-p2[0])**2 + (p1[1]-p2[1])**2)
+from core.config_loader import load_config
+from core.event_engine import EventEngine
+from core.pipeline import build_pipeline_from_config
+from core.runner import run_edge_loop
+from security.logger import VPAPLogger
 
-def classify_posture(keypoints):
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="PoseVision Edge — webcam")
+    p.add_argument(
+        "--config",
+        type=Path,
+        default=ROOT / "config" / "config.yaml",
+        help="Path to config.yaml",
+    )
+    p.add_argument("--source", type=int, default=None, help="Camera index (default from config)")
+    p.add_argument("--ppe-weights", type=Path, help="Override PPE model path")
+    p.add_argument("--pose-weights", type=Path, help="Override pose model path")
+    p.add_argument(
+        "--save-video",
+        type=Path,
+        default=None,
+        help="Optional path to save annotated stream (opt-in)",
+    )
+    p.add_argument(
+        "--vpap-log",
+        type=Path,
+        default=None,
+        help="VPAP JSONL log path",
+    )
+    p.add_argument("--no-view", action="store_true", help="Do not show preview window")
+    p.add_argument("--log-structured", action="store_true", help="Log per-frame JSON events")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = load_config(args.config)
+    if args.ppe_weights:
+        cfg.setdefault("models", {})["ppe_weights"] = str(args.ppe_weights)
+    if args.pose_weights:
+        cfg.setdefault("models", {})["pose_weights"] = str(args.pose_weights)
+
+    cam = cfg.get("camera", {})
+    src = args.source if args.source is not None else cam.get("source", 0)
     try:
-        l_shoulder = keypoints[5]
-        r_shoulder = keypoints[6]
-        l_hip = keypoints[11]
-        r_hip = keypoints[12]
-        l_ankle = keypoints[15]
-        r_ankle = keypoints[16]
-        nose = keypoints[0]
+        src = int(src)
+    except (TypeError, ValueError):
+        src = 0
 
-        shoulder_mid = [(l_shoulder[0] + r_shoulder[0]) / 2, (l_shoulder[1] + r_shoulder[1]) / 2]
-        hip_mid = [(l_hip[0] + r_hip[0]) / 2, (l_hip[1] + r_hip[1]) / 2]
-        ankle_mid = [(l_ankle[0] + r_ankle[0]) / 2, (l_ankle[1] + r_ankle[1]) / 2]
+    log_cfg = cfg.get("logging", {})
+    vpap_path = args.vpap_log or (ROOT / log_cfg.get("vpap_log_path", "logs/vpap_events.jsonl"))
+    vpap = VPAPLogger(Path(vpap_path))
 
-        torso_len = euclidean(shoulder_mid, hip_mid)
-        full_body_height = euclidean(nose, ankle_mid)
-        vertical_leg = (abs(l_hip[1] - l_ankle[1]) + abs(r_hip[1] - r_ankle[1])) / 2
-        total_height = torso_len + vertical_leg
-        leg_ratio = vertical_leg / total_height
-        compression = torso_len / full_body_height
+    (ROOT / "logs").mkdir(parents=True, exist_ok=True)
+    log_format = "%(asctime)s [%(levelname)s] %(message)s"
+    root_log = logging.getLogger()
+    root_log.setLevel(logging.INFO)
+    root_log.handlers.clear()
+    sh = logging.StreamHandler()
+    sh.setFormatter(logging.Formatter(log_format))
+    root_log.addHandler(sh)
+    fh = logging.FileHandler(ROOT / "logs" / "posevision_console.log", encoding="utf-8")
+    fh.setFormatter(logging.Formatter(log_format))
+    root_log.addHandler(fh)
 
-        dx = hip_mid[0] - shoulder_mid[0]
-        dy = hip_mid[1] - shoulder_mid[1]
-        torso_angle = abs(math.degrees(math.atan2(dy, dx)))
+    pipeline = build_pipeline_from_config(ROOT, cfg)
+    debounce = int(cfg.get("event_engine", {}).get("debounce_frames", 15))
+    event_engine = EventEngine(debounce_frames=debounce)
 
-        if 60 <= torso_angle < 100:
-            return "Standing"
-        elif 100 <= torso_angle < 130:
-            return "Sitting"
-        elif torso_angle >= 130:
-            return "Lying/Fallen"
-        else:
-            return "Unknown"
-    except:
-        return "Unknown"
+    cap = cv2.VideoCapture(src)
+    if not cap.isOpened():
+        logging.error("Cannot open camera source %s", src)
+        sys.exit(1)
 
-# ---------------- Main ----------------
-if len(sys.argv) != 4:
-    print("Usage: python fused_webcam_pipeline.py yolov8n-pose.pt yolov8n-ppe.pt ppe.yaml")
-    sys.exit(1)
+    save = args.save_video
+    if save is None and cfg.get("privacy", {}).get("allow_video_export"):
+        save = ROOT / "assets" / "outputs" / "webcam_session.mp4"
 
-pose_model_path = sys.argv[1]
-ppe_model_path = sys.argv[2]
-yaml_path = sys.argv[3]
-
-# Load models
-pose_model = YOLO(pose_model_path)
-ppe_model = YOLO(ppe_model_path)
-
-# Load class names
-with open(yaml_path, "r") as f:
-    data = yaml.safe_load(f)
-    label_map = {int(k): v for k, v in data["names"].items()} if isinstance(data["names"], dict) else {i: v for i, v in enumerate(data["names"])}
-
-# Start webcam
-cap = cv2.VideoCapture(0)
-if not cap.isOpened():
-    print("Error: Could not open webcam.")
-    sys.exit(1)
-
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        break
-
-    pose_results = pose_model(frame, verbose=False)
-    ppe_results = ppe_model(frame, verbose=False)
-    annotated = frame.copy()
-
-    for box in ppe_results[0].boxes:
-        cls = int(box.cls[0])
-        label = label_map.get(cls, str(cls))
-        x1, y1, x2, y2 = map(int, box.xyxy[0])
-
-        if "no" in label.lower():
-            color = (0, 0, 255)  # Red
-        else:
-            color = (0, 255, 0)  # Green
-
-        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-        cv2.putText(annotated, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-
-    for kp in pose_results[0].keypoints:
-        keypoints = kp.xy[0].tolist()
-        for x, y in keypoints:
-            cv2.circle(annotated, (int(x), int(y)), 4, (0, 255, 0), -1)
-
-        posture = classify_posture(keypoints)
+    run_edge_loop(
+        cap,
+        pipeline,
+        event_engine,
+        vpap,
+        view=not args.no_view,
+        window_name="PoseVision Edge — Webcam",
+        save_video_path=save,
+        log_debounced=True,
+        log_structured=args.log_structured,
+    )
 
 
-    cv2.imshow("Webcam PPE + Pose Detection", annotated)
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
-
-cap.release()
-cv2.destroyAllWindows()
+if __name__ == "__main__":
+    main()

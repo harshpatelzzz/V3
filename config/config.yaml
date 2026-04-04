@@ -1,0 +1,58 @@
+# PoseVision Edge AI — runtime configuration
+# Paths are relative to the pose-vision project root unless absolute.
+
+models:
+  ppe_weights: "models/yolov8n-ppe.pt"
+  pose_weights: "models/yolov8n-pose.pt"
+  ppe_class_yaml: "models/ppe.yaml"
+
+camera:
+  # Webcam index or video file path (overridden by CLI)
+  source: 0
+  # Use string for file: "assets/videos/example_workers.mp4"
+
+inference:
+  iou_person_ppe: 0.25
+  iou_pose_person: 0.3
+  conf_threshold: 0.25
+
+posture:
+  standing_min_deg: 60
+  standing_max_deg: 100
+  sitting_max_deg: 130
+  # Above sitting_max_deg => Lying (fall risk)
+
+tripwire:
+  enabled: true
+  # Polygon in pixel coordinates [x, y] — set to your camera FOV (clockwise or counter-clockwise)
+  polygon:
+    - [100, 100]
+    - [540, 100]
+    - [540, 380]
+    - [100, 380]
+
+privacy:
+  # Never persist raw frames; keep only in RAM for live preview
+  volatile_frame_buffer_size: 2
+  # Allow optional annotated video export (must opt in via CLI)
+  allow_video_export: false
+
+event_engine:
+  debounce_frames: 15
+
+logging:
+  vpap_log_path: "logs/vpap_events.jsonl"
+  console: true
+
+api:
+  host: "127.0.0.1"
+  port: 8000
+
+attestation:
+  model_globs:
+    - "models/*.pt"
+  script_globs:
+    - "core/**/*.py"
+    - "scripts/**/*.py"
+    - "security/**/*.py"
+    - "api/**/*.py"

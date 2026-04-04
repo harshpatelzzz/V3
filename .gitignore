@@ -1,6 +1,11 @@
 anaconda_projects/
 Presentation/
 
+# User request: do not version PDF / Markdown / Office decks
+*.pdf
+*.md
+*.pptx
+
 # Anaconda environments
 env/
 venv/
