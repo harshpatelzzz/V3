@@ -13,7 +13,7 @@ import numpy as np
 import yaml
 from ultralytics import YOLO
 
-from core.geometry import bbox_center, iou_xyxy, point_inside_polygon
+from core.geometry import bbox_center, inside_ratio_xyxy, iou_xyxy, point_inside_polygon
 from core.posture import classify_posture
 from core.volatile_memory import VolatileFrameStore
 
@@ -57,6 +57,7 @@ class EdgeVisionPipeline:
     pose_model_path: Path
     ppe_yaml_path: Path
     iou_person_ppe: float = 0.25
+    ppe_inside_person_min: float = 0.6
     iou_pose_person: float = 0.3
     conf_threshold: float = 0.25
     posture_angles: Dict[str, float] = field(default_factory=dict)
@@ -267,20 +268,35 @@ class EdgeVisionPipeline:
         vest_neg = 0.0
 
         for box, _cid, label in items:
-            ov = iou_xyxy(person_box, box)
-            if ov < self.iou_person_ppe:
+            # Helmet/vest boxes are much smaller than person boxes; pure IoU can be near 0
+            # even when PPE is correctly inside the person region.
+            ov_iou = iou_xyxy(person_box, box)
+            ov_inside = inside_ratio_xyxy(person_box, box)
+            cx = (box[0] + box[2]) / 2.0
+            cy = (box[1] + box[3]) / 2.0
+            center_inside = (
+                person_box[0] <= cx <= person_box[2]
+                and person_box[1] <= cy <= person_box[3]
+            )
+            matched = (
+                ov_iou >= self.iou_person_ppe
+                or ov_inside >= self.ppe_inside_person_min
+                or (center_inside and ov_inside >= 0.2)
+            )
+            if not matched:
                 continue
+            score = max(ov_iou, ov_inside)
             low = label.lower()
             if "hardhat" in low or "helmet" in low:
                 if "no-" in low or "no_" in low:
-                    helmet_neg = max(helmet_neg, ov)
+                    helmet_neg = max(helmet_neg, score)
                 else:
-                    helmet_pos = max(helmet_pos, ov)
+                    helmet_pos = max(helmet_pos, score)
             if "vest" in low:
                 if "no-" in low or "no_" in low:
-                    vest_neg = max(vest_neg, ov)
+                    vest_neg = max(vest_neg, score)
                 else:
-                    vest_pos = max(vest_pos, ov)
+                    vest_pos = max(vest_pos, score)
 
         if helmet_pos == 0.0 and helmet_neg == 0.0:
             helmet = False
@@ -408,6 +424,7 @@ def build_pipeline_from_config(
         pose_model_path=pose_w,
         ppe_yaml_path=ppe_y,
         iou_person_ppe=float(inf.get("iou_person_ppe", 0.25)),
+        ppe_inside_person_min=float(inf.get("ppe_inside_person_min", 0.6)),
         iou_pose_person=float(inf.get("iou_pose_person", 0.3)),
         conf_threshold=float(inf.get("conf_threshold", 0.25)),
         posture_angles=dict(posture),

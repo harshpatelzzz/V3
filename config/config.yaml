@@ -13,6 +13,9 @@ camera:
 
 inference:
   iou_person_ppe: 0.25
+  # Small PPE boxes (helmet/vest) often have tiny IoU with full person box.
+  # This requires that at least this fraction of PPE box lies inside person box.
+  ppe_inside_person_min: 0.4
   iou_pose_person: 0.3
   conf_threshold: 0.25
 
