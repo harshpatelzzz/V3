@@ -5,6 +5,7 @@ Presentation/
 *.pdf
 *.md
 !README.md
+!docs/*.md
 *.pptx
 
 # Anaconda environments

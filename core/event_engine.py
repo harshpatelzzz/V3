@@ -13,6 +13,7 @@ class HighLevelEvent(str, Enum):
     NO_VEST = "NO_VEST"
     INTRUSION = "INTRUSION"
     FALL_DETECTED = "FALL_DETECTED"
+    TAMPER_DETECTED = "TAMPER_DETECTED"
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,21 @@ class EventEngine:
                 self._events.append(de)
 
         return emitted
+
+    def emit_tamper_event(self) -> DebouncedEvent:
+        """Emit an unconditional TAMPER_DETECTED event (bypasses debounce)."""
+        from datetime import datetime, timezone
+
+        ev = DebouncedEvent(
+            kind=HighLevelEvent.TAMPER_DETECTED,
+            person_id=-1,
+            payload={
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "source": "hardware_monitor",
+            },
+        )
+        self._events.append(ev)
+        return ev
 
     def recent_events(self, limit: int = 100) -> List[DebouncedEvent]:
         """Return up to ``limit`` most recent debounced events (oldest first)."""

@@ -1,1 +1,1 @@
-"""Security: VPAP logging and attestation."""
+"""Security: VPAP logging, attestation, and zeroization."""

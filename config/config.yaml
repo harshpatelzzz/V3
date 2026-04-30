@@ -51,6 +51,18 @@ api:
   host: "127.0.0.1"
   port: 8000
 
+hardware_security:
+  enabled: true
+  mode: "simulation"        # "gpio", "serial", or "simulation"
+  gpio_pin: 17
+  serial_port: "/dev/ttyUSB0"
+  baudrate: 115200
+
+zeroization:
+  delete_models: false
+  log_dir: "logs/"
+  shutdown_on_tamper: false  # set true in production
+
 attestation:
   model_globs:
     - "models/*.pt"

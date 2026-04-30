@@ -1,14 +1,14 @@
-"""FastAPI server: ingest VPAP events and expose attestation report."""
+"""FastAPI server: ingest VPAP events, attestation, and hardware security status."""
 
 from __future__ import annotations
 
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
-# Project root: parent of api/
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -21,6 +21,7 @@ DEFAULT_LOG = ROOT / "logs" / "vpap_events.jsonl"
 app = FastAPI(title="PoseVision Edge API", version="1.0.0")
 
 _vpap: VPAPLogger | None = None
+_hw_monitor: Optional[Any] = None
 
 
 def get_vpap() -> VPAPLogger:
@@ -29,6 +30,12 @@ def get_vpap() -> VPAPLogger:
         path = Path(os.environ.get("POSEVISION_VPAP_LOG", str(DEFAULT_LOG)))
         _vpap = VPAPLogger(path)
     return _vpap
+
+
+def set_hardware_monitor(monitor: Any) -> None:
+    """Called at startup to share the HardwareMonitor instance with the API."""
+    global _hw_monitor
+    _hw_monitor = monitor
 
 
 @app.post("/event")
@@ -50,6 +57,26 @@ def get_attestation() -> Dict[str, Any]:
     if cfg_att:
         models = [cfg_att]
     return generate_attestation_report(ROOT, model_globs=models, script_globs=scripts)
+
+
+@app.get("/security/status")
+def security_status() -> Dict[str, Any]:
+    """Return hardware tamper detection status."""
+    if _hw_monitor is None:
+        return {
+            "tamper_detected": False,
+            "hardware_security_enabled": False,
+            "last_event": None,
+        }
+
+    status = _hw_monitor.get_status()
+    return {
+        "tamper_detected": status["tamper_detected"],
+        "hardware_security_enabled": True,
+        "mode": status["mode"],
+        "monitor_running": status["monitor_running"],
+        "last_event": status["last_tamper_time"],
+    }
 
 
 @app.get("/health")
