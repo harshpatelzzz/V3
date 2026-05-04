@@ -1,22 +1,28 @@
-"""VPAP: tamper-evident JSON log chain using SHA-256."""
+"""VPAP: tamper-evident JSON log chain using SHA-256, with optional secure debounced logging."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 GENESIS_PREV_HASH = "0" * 64
 
 
 def _canonical_json(obj: Any) -> str:
+    """Deterministic JSON for hashing (compact, sorted keys)."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+# Public alias for chain verification and external tools.
+canonical_json = _canonical_json
 
 
 class VPAPLogger:
     """
-    Append-only log where each record chains ``current_hash = SHA256(prev_hash + event)``.
+    Append-only log where each record chains ``current_hash = SHA256(prev_hash + canonical_json(event))``.
 
     Records are stored as JSON Lines (one JSON object per line).
     """
@@ -37,7 +43,7 @@ class VPAPLogger:
                     continue
                 rec = json.loads(line)
                 return str(rec.get("current_hash", GENESIS_PREV_HASH))
-        except (OSError, json.JSONDecodeError, KeyError):
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
             pass
         return GENESIS_PREV_HASH
 
@@ -61,7 +67,7 @@ class VPAPLogger:
         }
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.log_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, sort_keys=True) + "\n")
+            f.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
         self._prev_hash = current_hash
         return record
 
@@ -75,22 +81,109 @@ class VPAPLogger:
             return True
         expected_prev = GENESIS_PREV_HASH
         count = 0
-        with open(self.log_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                rec = json.loads(line)
-                if rec.get("prev_hash") != expected_prev:
-                    return False
-                ev = rec["event"]
-                canonical = _canonical_json(ev)
-                combined = (expected_prev + canonical).encode("utf-8")
-                calc = hashlib.sha256(combined).hexdigest()
-                if calc != rec.get("current_hash"):
-                    return False
-                expected_prev = rec["current_hash"]
-                count += 1
-                if max_records is not None and count >= max_records:
-                    break
+        try:
+            with open(self.log_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    if rec.get("prev_hash") != expected_prev:
+                        return False
+                    ev = rec["event"]
+                    canonical = _canonical_json(ev)
+                    combined = (expected_prev + canonical).encode("utf-8")
+                    calc = hashlib.sha256(combined).hexdigest()
+                    if calc != rec.get("current_hash"):
+                        return False
+                    expected_prev = str(rec.get("current_hash", ""))
+                    count += 1
+                    if max_records is not None and count >= max_records:
+                        break
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+            return False
         return True
+
+
+def normalize_event_record(
+    *,
+    alert_type: str,
+    person_id: int,
+    observation: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Standardize an event to the project schema (timestamp, person_id, bbox, ppe, posture, intrusion).
+
+    ``alert_type`` is included for debouncing and audit (e.g. NO_HELMET).
+    """
+    ppe = observation.get("ppe") or {}
+    bbox = observation.get("bbox")
+    if not isinstance(bbox, list) or len(bbox) != 4:
+        bbox = [0.0, 0.0, 0.0, 0.0]
+    return {
+        "timestamp": str(observation.get("timestamp", "")),
+        "person_id": int(person_id),
+        "bbox": [float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])],
+        "ppe": {
+            "helmet": bool(ppe.get("helmet", False)),
+            "vest": bool(ppe.get("vest", False)),
+        },
+        "posture": str(observation.get("posture", "Unknown")),
+        "intrusion": bool(observation.get("intrusion", False)),
+        "alert_type": str(alert_type),
+    }
+
+
+class SecureLogger:
+    """
+    Hash-chained VPAP logging with time-based debounce on (person_id, alert_type).
+
+    Reduces log spam while preserving tamper-evident structure.
+    """
+
+    def __init__(self, log_path: Path, debounce_seconds: float = 2.0) -> None:
+        self._vpap = VPAPLogger(log_path)
+        self._debounce_seconds = max(0.0, float(debounce_seconds))
+        self._last_emit: Dict[Tuple[int, str], float] = {}
+
+    @property
+    def log_path(self) -> Path:
+        return self._vpap.log_path
+
+    @property
+    def prev_hash(self) -> str:
+        return self._vpap.prev_hash
+
+    def _debounce_key(self, event: Dict[str, Any]) -> Tuple[int, str]:
+        pid = int(event.get("person_id", -1))
+        et = str(event.get("alert_type", "EVENT"))
+        return (pid, et)
+
+    def log_event(self, event: Dict[str, Any], *, force: bool = False) -> Optional[Dict[str, str]]:
+        """
+        Append ``event`` if not suppressed by debounce.
+
+        Returns the VPAP record dict, or None if skipped due to cooldown.
+        """
+        if not force and self._debounce_seconds > 0:
+            key = self._debounce_key(event)
+            now = time.monotonic()
+            last = self._last_emit.get(key)
+            if last is not None and (now - last) < self._debounce_seconds:
+                return None
+            self._last_emit[key] = now
+
+        return self._vpap.append(event)
+
+    def append(self, event: Dict[str, Any]) -> Optional[Dict[str, str]]:
+        """Same as :meth:`log_event` without ``force`` (may return ``None`` if debounced)."""
+        return self.log_event(event, force=False)
+
+    def append_forced(self, event: Dict[str, Any]) -> Dict[str, str]:
+        """Always append (e.g. tamper or operator events)."""
+        out = self.log_event(event, force=True)
+        assert out is not None
+        return out
+
+    def verify_chain(self, max_records: Optional[int] = None) -> bool:
+        return self._vpap.verify_chain(max_records=max_records)

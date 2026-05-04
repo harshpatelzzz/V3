@@ -6,14 +6,14 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 import cv2
 import numpy as np
 
 from core.event_engine import EventEngine
 from core.pipeline import EdgeVisionPipeline
-from security.logger import VPAPLogger
+from security.logger import SecureLogger, VPAPLogger, normalize_event_record
 
 _tamper_log_handler: Optional[logging.FileHandler] = None
 
@@ -38,7 +38,7 @@ def setup_hardware_monitor(
     config: Dict[str, Any],
     project_root: Path,
     event_engine: EventEngine,
-    vpap: Optional[VPAPLogger],
+    vpap: Optional[Union[VPAPLogger, SecureLogger]],
     pipeline: EdgeVisionPipeline,
     stop_flag: threading.Event,
 ) -> Optional[Any]:
@@ -77,13 +77,21 @@ def setup_hardware_monitor(
 
         tamper_ev = event_engine.emit_tamper_event()
         if vpap is not None:
-            vpap.append(
-                {
-                    "alert_type": tamper_ev.kind.value,
-                    "person_id": tamper_ev.person_id,
-                    "observation": tamper_ev.payload,
-                }
+            pl = tamper_ev.payload if isinstance(tamper_ev.payload, dict) else {"detail": tamper_ev.payload}
+            rec_payload = {**pl}
+            rec_payload.setdefault("bbox", [0.0, 0.0, 0.0, 0.0])
+            rec_payload.setdefault("ppe", {"helmet": False, "vest": False})
+            rec_payload.setdefault("posture", "Unknown")
+            rec_payload.setdefault("intrusion", False)
+            rec = normalize_event_record(
+                alert_type=tamper_ev.kind.value,
+                person_id=tamper_ev.person_id,
+                observation=rec_payload,
             )
+            if isinstance(vpap, SecureLogger):
+                vpap.append_forced(rec)
+            else:
+                vpap.append(rec)
 
         volatile = getattr(pipeline, "volatile_store", None)
         full_zeroization(
@@ -103,7 +111,7 @@ def run_edge_loop(
     cap: cv2.VideoCapture,
     pipeline: EdgeVisionPipeline,
     event_engine: EventEngine,
-    vpap: Optional[VPAPLogger],
+    vpap: Optional[Union[VPAPLogger, SecureLogger]],
     *,
     view: bool = True,
     window_name: str = "PoseVision Edge",
@@ -137,13 +145,20 @@ def run_edge_loop(
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps_cap = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    writer: Optional[cv2.VideoWriter] = None
+
+    export_path: Optional[Path] = None
     if save_video_path is not None:
-        save_video_path = Path(save_video_path)
-        save_video_path.parent.mkdir(parents=True, exist_ok=True)
+        candidate = Path(save_video_path)
+        pg = getattr(pipeline, "privacy_guard", None)
+        if pg is None or pg.assert_export_allowed(candidate):
+            export_path = candidate
+
+    writer: Optional[cv2.VideoWriter] = None
+    if export_path is not None:
+        export_path.parent.mkdir(parents=True, exist_ok=True)
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(
-            str(save_video_path),
+            str(export_path),
             fourcc,
             float(fps_cap),
             (width, height),
@@ -181,13 +196,15 @@ def run_edge_loop(
                         d.payload,
                     )
                 if vpap is not None:
-                    vpap.append(
-                        {
-                            "alert_type": d.kind.value,
-                            "person_id": d.person_id,
-                            "observation": d.payload,
-                        }
+                    payload = normalize_event_record(
+                        alert_type=d.kind.value,
+                        person_id=d.person_id,
+                        observation=d.payload,
                     )
+                    if isinstance(vpap, SecureLogger):
+                        vpap.log_event(payload)
+                    else:
+                        vpap.append(payload)
 
             vis = result.annotated_bgr.copy()
             _draw_fps(vis, fps_smooth)

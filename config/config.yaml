@@ -44,6 +44,9 @@ event_engine:
   debounce_frames: 15
 
 logging:
+  secure: true
+  debounce_seconds: 2
+  log_file: "logs/secure_log.jsonl"
   vpap_log_path: "logs/vpap_events.jsonl"
   console: true
 

@@ -51,3 +51,7 @@ wheels/
 # System files
 .DS_Store
 Thumbs.db
+
+# Runtime logs and local weight downloads (not for version control)
+logs/
+/yolov8n*.pt

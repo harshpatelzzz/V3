@@ -15,6 +15,7 @@ from ultralytics import YOLO
 
 from core.geometry import bbox_center, inside_ratio_xyxy, iou_xyxy, point_inside_polygon
 from core.posture import classify_posture
+from core.privacy_guard import PrivacyGuard
 from core.volatile_memory import VolatileFrameStore
 
 BBox = Tuple[float, float, float, float]
@@ -64,6 +65,7 @@ class EdgeVisionPipeline:
     tripwire_enabled: bool = True
     tripwire_polygon: List[List[float]] = field(default_factory=list)
     volatile_store: Optional[VolatileFrameStore] = None
+    privacy_guard: Optional[PrivacyGuard] = None
 
     _ppe_model: Any = field(init=False, repr=False)
     _pose_model: Any = field(init=False, repr=False)
@@ -98,6 +100,9 @@ class EdgeVisionPipeline:
         t0 = time.perf_counter()
         if timestamp_iso is None:
             timestamp_iso = datetime.now(timezone.utc).isoformat()
+
+        if self.privacy_guard is not None:
+            frame_bgr = self.privacy_guard.safe_frame_view(frame_bgr)
 
         pose_res = self._pose_model(
             frame_bgr,
@@ -161,6 +166,8 @@ class EdgeVisionPipeline:
             self._draw_person_overlay(annotated, pbox, pid, assoc, raw_posture, intrusion)
 
         self.volatile_store.push(annotated)
+        if self.privacy_guard is not None:
+            self.privacy_guard.enforce_memory_only(self.volatile_store)
 
         return FrameProcessResult(
             structured_events=structured,
@@ -412,6 +419,8 @@ def build_pipeline_from_config(
     posture = config.get("posture", {})
     tw = config.get("tripwire", {})
     priv = config.get("privacy", {})
+    allow_export = bool(priv.get("allow_video_export", False))
+    privacy_guard = PrivacyGuard(Path(project_root), allow_video_export=allow_export)
 
     pr = Path(project_root)
     ppe_w = _resolve_path(pr, models.get("ppe_weights", "models/yolov8n-ppe.pt"))
@@ -431,4 +440,5 @@ def build_pipeline_from_config(
         tripwire_enabled=bool(tw.get("enabled", True)),
         tripwire_polygon=list(tw.get("polygon", [])),
         volatile_store=VolatileFrameStore(maxlen=int(priv.get("volatile_frame_buffer_size", 2))),
+        privacy_guard=privacy_guard,
     )

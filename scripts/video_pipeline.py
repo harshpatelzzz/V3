@@ -22,7 +22,7 @@ from core.config_loader import load_config
 from core.event_engine import EventEngine
 from core.pipeline import build_pipeline_from_config
 from core.runner import run_edge_loop
-from security.logger import VPAPLogger
+from security.logger import SecureLogger, VPAPLogger
 
 
 def parse_args() -> argparse.Namespace:
@@ -75,8 +75,15 @@ def main() -> None:
         sys.exit(1)
 
     log_cfg = cfg.get("logging", {})
-    vpap_path = args.vpap_log or (ROOT / log_cfg.get("vpap_log_path", "logs/vpap_events.jsonl"))
-    vpap = VPAPLogger(Path(vpap_path))
+    if bool(log_cfg.get("secure", False)):
+        log_path = args.vpap_log or (ROOT / log_cfg.get("log_file", "logs/secure_log.jsonl"))
+        vpap = SecureLogger(
+            Path(log_path),
+            debounce_seconds=float(log_cfg.get("debounce_seconds", 2.0)),
+        )
+    else:
+        legacy = args.vpap_log or (ROOT / log_cfg.get("vpap_log_path", "logs/vpap_events.jsonl"))
+        vpap = VPAPLogger(Path(legacy))
 
     (ROOT / "logs").mkdir(parents=True, exist_ok=True)
     log_format = "%(asctime)s [%(levelname)s] %(message)s"
@@ -113,6 +120,8 @@ def main() -> None:
         save_video_path=save,
         log_debounced=True,
         log_structured=args.log_structured,
+        config=cfg,
+        project_root=ROOT,
     )
 
 
