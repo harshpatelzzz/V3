@@ -100,6 +100,73 @@ def verify_chain() -> Dict[str, Any]:
     return out
 
 
+@app.get("/blockchain")
+def blockchain_summary() -> Dict[str, Any]:
+    vp = get_vpap()
+    if not isinstance(vp, SecureLogger):
+        raise HTTPException(status_code=400, detail="blockchain available only in secure logging mode")
+    return vp.blockchain_summary()
+
+
+@app.get("/blockchain/verify")
+def blockchain_verify() -> Dict[str, Any]:
+    vp = get_vpap()
+    if not isinstance(vp, SecureLogger):
+        raise HTTPException(status_code=400, detail="blockchain available only in secure logging mode")
+    return vp.verify_blockchain()
+
+
+@app.get("/block/{index}")
+def get_block(index: int) -> Dict[str, Any]:
+    vp = get_vpap()
+    if not isinstance(vp, SecureLogger):
+        raise HTTPException(status_code=400, detail="blockchain available only in secure logging mode")
+    block = vp.get_block(index)
+    if block is None:
+        raise HTTPException(status_code=404, detail="block not found")
+    return block
+
+
+@app.get("/merkle/root")
+def get_merkle_root() -> Dict[str, Any]:
+    vp = get_vpap()
+    if not isinstance(vp, SecureLogger):
+        raise HTTPException(status_code=400, detail="blockchain available only in secure logging mode")
+    return {"merkle_root": vp.latest_merkle_root()}
+
+
+@app.get("/nodes")
+def get_nodes() -> Dict[str, Any]:
+    vp = get_vpap()
+    if not isinstance(vp, SecureLogger):
+        raise HTTPException(status_code=400, detail="blockchain available only in secure logging mode")
+    return vp.node_status()
+
+
+@app.get("/ipfs/{cid}")
+def get_ipfs(cid: str) -> Dict[str, Any]:
+    vp = get_vpap()
+    if not isinstance(vp, SecureLogger):
+        raise HTTPException(status_code=400, detail="blockchain available only in secure logging mode")
+    try:
+        return vp.get_ipfs_metadata(cid)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="CID not found") from None
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.post("/tamper/simulate")
+def tamper_simulate() -> Dict[str, Any]:
+    vp = get_vpap()
+    if not isinstance(vp, SecureLogger):
+        raise HTTPException(status_code=400, detail="blockchain available only in secure logging mode")
+    try:
+        return vp.simulate_tamper()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 @app.get("/attestation")
 def get_attestation() -> Dict[str, Any]:
     """Return SHA-256 integrity report for models and pipeline scripts."""

@@ -8,6 +8,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+try:
+    from blockchain.blockchain import Blockchain
+except Exception:  # pragma: no cover
+    Blockchain = None  # type: ignore[assignment]
+
 GENESIS_PREV_HASH = "0" * 64
 
 
@@ -145,6 +150,11 @@ class SecureLogger:
         self._vpap = VPAPLogger(log_path)
         self._debounce_seconds = max(0.0, float(debounce_seconds))
         self._last_emit: Dict[Tuple[int, str], float] = {}
+        self._blockchain = (
+            Blockchain(ledger_path=self._vpap.log_path.parent / "blockchain_ledger.json")
+            if Blockchain is not None
+            else None
+        )
 
     @property
     def log_path(self) -> Path:
@@ -173,7 +183,14 @@ class SecureLogger:
                 return None
             self._last_emit[key] = now
 
-        return self._vpap.append(event)
+        record = self._vpap.append(event)
+        if self._blockchain is not None:
+            try:
+                self._blockchain.add_block(event)
+            except Exception:
+                # Preserve existing secure logging behavior even if blockchain sidecar is unavailable.
+                pass
+        return record
 
     def append(self, event: Dict[str, Any]) -> Optional[Dict[str, str]]:
         """Same as :meth:`log_event` without ``force`` (may return ``None`` if debounced)."""
@@ -187,3 +204,49 @@ class SecureLogger:
 
     def verify_chain(self, max_records: Optional[int] = None) -> bool:
         return self._vpap.verify_chain(max_records=max_records)
+
+    @property
+    def blockchain(self) -> Any:
+        if self._blockchain is None:
+            raise RuntimeError("blockchain backend unavailable")
+        return self._blockchain
+
+    def blockchain_summary(self) -> Dict[str, Any]:
+        if self._blockchain is None:
+            raise RuntimeError("blockchain backend unavailable")
+        return self._blockchain.export_chain_json()
+
+    def verify_blockchain(self) -> Dict[str, Any]:
+        if self._blockchain is None:
+            raise RuntimeError("blockchain backend unavailable")
+        ok, corrupt_idx, reason = self._blockchain.validate_chain()
+        return {
+            "status": "valid" if ok else "tampered",
+            "corrupt_block_index": corrupt_idx,
+            "reason": reason,
+        }
+
+    def get_block(self, index: int) -> Optional[Dict[str, Any]]:
+        if self._blockchain is None:
+            raise RuntimeError("blockchain backend unavailable")
+        return self._blockchain.get_block(index)
+
+    def latest_merkle_root(self) -> str:
+        if self._blockchain is None:
+            raise RuntimeError("blockchain backend unavailable")
+        return self._blockchain.latest_merkle_root()
+
+    def node_status(self) -> Dict[str, Any]:
+        if self._blockchain is None:
+            raise RuntimeError("blockchain backend unavailable")
+        return {"nodes": self._blockchain.nodes_status()}
+
+    def get_ipfs_metadata(self, cid: str) -> Dict[str, Any]:
+        if self._blockchain is None:
+            raise RuntimeError("blockchain backend unavailable")
+        return self._blockchain.ipfs_get(cid)
+
+    def simulate_tamper(self) -> Dict[str, Any]:
+        if self._blockchain is None:
+            raise RuntimeError("blockchain backend unavailable")
+        return self._blockchain.simulate_tamper()
