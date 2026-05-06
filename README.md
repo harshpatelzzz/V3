@@ -18,6 +18,7 @@ Designed for **near–real-time** inference: **one forward pass per model per fr
 - [Running the pipeline](#running-the-pipeline)
 - [HTTP API](#http-api)
 - [Logging (VPAP)](#logging-vpap)
+- [Blockchain Audit Layer](#blockchain-audit-layer)
 - [Attestation](#attestation)
 - [Privacy](#privacy)
 - [Structured events](#structured-events)
@@ -38,6 +39,8 @@ Designed for **near–real-time** inference: **one forward pass per model per fr
 | **Tripwire** | Closed polygon + `cv2.pointPolygonTest` on person center → intrusion flag |
 | **Event engine** | Debounced alerts: `NO_HELMET`, `NO_VEST`, `INTRUSION`, `FALL_DETECTED` |
 | **VPAP logs** | SHA-256 chained JSON Lines (`prev_hash` → `current_hash`) |
+| **Blockchain audit** | Private PoA chain with signed blocks, Merkle roots, and distributed node sync |
+| **Encrypted metadata storage** | Event metadata encrypted with Fernet and stored via IPFS CID references |
 | **Attestation** | SHA-256 of `models/*.pt` and core pipeline Python sources |
 | **Volatile frames** | Recent frames kept only in RAM (no default frame export to disk) |
 | **FPS overlay** | Smoothed FPS on the preview window |
@@ -65,12 +68,18 @@ flowchart LR
   end
   EV --> EE[Event engine + debounce]
   EE --> VPAP[VPAP Logger]
+  EE --> BC[Private Blockchain]
+  BC --> MR[Merkle Root]
+  BC --> IPFS[Encrypted metadata on IPFS]
+  BC --> NODES[PoA nodes A/B/C]
   EE --> UI[Preview + optional MP4]
   subgraph API
     ATT[Attestation module]
   end
   VPAP --> FS[JSONL on disk]
+  BC --> BCL[(blockchain_ledger.json)]
   ATT --> HTTP[FastAPI]
+  BCL --> HTTP
 ```
 
 ---
@@ -91,9 +100,18 @@ pose-vision/
 │   └── config_loader.py
 ├── security/
 │   ├── logger.py            # VPAP hash chain
+│   ├── signature.py         # RSA sign/verify for blockchain blocks
 │   └── attestation.py       # Integrity report for models + scripts
+├── blockchain/
+│   ├── block.py             # Block model + hashing
+│   ├── blockchain.py        # Chain manager + validation + sync
+│   ├── merkle.py            # Merkle tree utilities
+│   ├── consensus.py         # Proof-of-Authority whitelist
+│   └── node.py              # Distributed node simulation
+├── storage/
+│   └── ipfs_client.py       # Encrypted metadata IPFS adapter
 ├── api/
-│   └── server.py            # FastAPI: /event, /attestation, /health
+│   └── server.py            # FastAPI: events + verification + blockchain endpoints
 ├── models/
 │   ├── ppe.yaml             # Class names for PPE detector
 │   ├── yolov8n-ppe.pt       # (you provide)
@@ -115,6 +133,8 @@ pose-vision/
 - **PyTorch** + **CUDA** optional (CPU runs; GPU recommended for real-time)
 - **OpenCV** for capture and drawing
 - **Ultralytics** YOLOv8
+- **cryptography** for Fernet encryption and RSA signatures
+- **ipfshttpclient** for IPFS metadata storage
 
 See `requirements.txt` for pinned-style minimum versions.
 
@@ -229,6 +249,7 @@ Environment overrides:
 | Variable | Effect |
 |----------|--------|
 | `POSEVISION_VPAP_LOG` | Path to VPAP JSONL used by `POST /event` |
+| `POSEVISION_SECURE_LOG` | Explicit secure JSONL path override |
 | `POSEVISION_API_HOST` / `POSEVISION_API_PORT` | Bind address when running `python api/server.py` |
 
 | Endpoint | Method | Description |
@@ -236,12 +257,21 @@ Environment overrides:
 | `/health` | GET | Liveness |
 | `/attestation` | GET | JSON integrity report (model + script SHA-256) |
 | `/event` | POST | Append a JSON event into the VPAP chain |
+| `/verify` | GET | Verify VPAP JSONL hash chain integrity |
+| `/blockchain` | GET | Export blockchain summary and full chain |
+| `/blockchain/verify` | GET | Verify blockchain integrity (hash/signature/link/Merkle) |
+| `/block/{index}` | GET | Fetch block by index |
+| `/merkle/root` | GET | Latest Merkle root |
+| `/nodes` | GET | Simulated distributed node status |
+| `/ipfs/{cid}` | GET | Fetch encrypted metadata payload by CID |
+| `/tamper/simulate` | POST | Intentionally modify a block for tamper-detection testing |
 
 Example:
 
 ```bash
 curl -s http://127.0.0.1:8000/attestation | jq .
 curl -s -X POST http://127.0.0.1:8000/event -H "Content-Type: application/json" -d "{\"alert_type\":\"TEST\",\"person_id\":0}"
+curl -s http://127.0.0.1:8000/blockchain/verify | jq .
 ```
 
 ---
@@ -261,6 +291,31 @@ Each appended record is a single JSON line:
 Where `current_hash = SHA256(prev_hash + canonical_json(event))` with sorted keys and compact separators. Use `security.logger.VPAPLogger.verify_chain()` to revalidate a file offline.
 
 Runtime alerts from the pipeline include fields such as `alert_type`, `person_id`, and `observation` (the structured per-frame payload).
+
+---
+
+## Blockchain Audit Layer
+
+The secure logger now includes a blockchain sidecar in secure mode:
+
+- Every accepted secure event is still written to VPAP JSONL.
+- The same event is converted into a blockchain block.
+- Block hash uses SHA-256 over `index`, `timestamp`, `event`, `previous_hash`, `merkle_root`, `ipfs_cid`, and `nonce`.
+- Each block is digitally signed with RSA.
+- Event metadata is encrypted with Fernet and persisted via IPFS (or mock CID fallback if IPFS is unavailable).
+- A lightweight PoA validator policy controls who can append blocks.
+- Simulated nodes (`localhost:8001`, `localhost:8002`, `localhost:8003`) receive synchronized chain copies.
+
+Tamper detection checks:
+
+- block payload hash mismatch
+- invalid signature
+- previous hash mismatch
+- Merkle root mismatch
+
+When tampering is detected, verification returns `status: tampered` and the corrupted block index.
+
+For full implementation notes, see `BLOCKCHAIN_ARCHITECTURE.md`.
 
 ---
 
