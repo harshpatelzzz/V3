@@ -97,6 +97,7 @@ pose-vision/
 │   ├── posture.py           # Torso-angle classification
 │   ├── geometry.py          # IoU, point-in-polygon
 │   ├── volatile_memory.py   # In-RAM frame ring buffer
+│   ├── stream_capture.py   # MJPEG/HTTP stream reconnect (ESP32-CAM)
 │   └── config_loader.py
 ├── security/
 │   ├── logger.py            # VPAP hash chain
@@ -116,6 +117,11 @@ pose-vision/
 │   ├── ppe.yaml             # Class names for PPE detector
 │   ├── yolov8n-ppe.pt       # (you provide)
 │   └── yolov8n-pose.pt      # (you provide)
+├── hardware/
+│   ├── esp32cam/            # ESP32-CAM firmware + sensor README
+│   ├── sensor_daemon.py
+│   ├── hardware_monitor.py  # ESP32 telemetry tamper bridge
+│   └── registry.py         # Shared telemetry for API
 ├── scripts/
 │   ├── video_pipeline.py
 │   ├── webcam_pipeline.py
@@ -193,12 +199,26 @@ Edit `config/config.yaml`:
 
 ## Running the pipeline
 
-All commands assume the project root as the current working directory and (if needed) `PYTHONPATH` or running from root so `core`, `security`, and `api` resolve. The scripts add the project root to `sys.path` automatically.
+All commands assume the **project root** as the current working directory. Scripts add the project root to `sys.path` automatically.
 
-### Webcam
+### Quick start (after [Installation](#installation))
+
+```bash
+# Windows PowerShell or cmd — activate venv first, then:
+cd PoseVision-Secure-Edge-AI-Surveillance-Node
+
+python scripts/webcam_pipeline.py --config config/config.yaml
+```
+
+Press **`q`** in the preview window to stop.
+
+---
+
+### Webcam (default camera index)
 
 ```bash
 python scripts/webcam_pipeline.py --config config/config.yaml
+python scripts/webcam_pipeline.py --source 0
 ```
 
 Optional:
@@ -209,6 +229,33 @@ python scripts/webcam_pipeline.py --no-view
 python scripts/webcam_pipeline.py --save-video runs/out.mp4
 python scripts/webcam_pipeline.py --vpap-log logs/custom_events.jsonl --log-structured
 ```
+
+---
+
+### ESP32-CAM (WiFi MJPEG stream)
+
+1. Flash `hardware/esp32cam/esp32cam_stream.ino`, note the camera’s IP from the Serial Monitor (115200 baud).
+2. Open `http://<camera-ip>:81/stream` in a browser to verify.
+3. Run the **same** pipeline over HTTP (OpenCV + FFmpeg):
+
+```bash
+python scripts/webcam_pipeline.py --source esp32cam --stream-url http://192.168.1.50:81/stream
+```
+
+Or set an environment variable (Windows PowerShell):
+
+```powershell
+$env:POSEVISION_ESP32_STREAM_URL = "http://192.168.1.50:81/stream"
+python scripts/webcam_pipeline.py --source esp32cam --stream-url $env:POSEVISION_ESP32_STREAM_URL
+```
+
+Optional tuning (see `config/config.yaml` → `camera` / `esp32_telemetry`):
+
+```bash
+python scripts/webcam_pipeline.py --source esp32cam --stream-url http://192.168.1.50:81/stream --target-fps 12 --no-view
+```
+
+Sensor telemetry (USB serial JSON from `sensor_monitor.ino`): set `esp32_telemetry.enabled: true` and `serial_port` in `config/config.yaml`. Firmware and wiring notes: `hardware/esp32cam/README.md`.
 
 ### Video file
 
@@ -244,6 +291,8 @@ Or:
 uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
+Run API and pipeline **in separate terminals** if you need both at once.
+
 Environment overrides:
 
 | Variable | Effect |
@@ -251,6 +300,7 @@ Environment overrides:
 | `POSEVISION_VPAP_LOG` | Path to VPAP JSONL used by `POST /event` |
 | `POSEVISION_SECURE_LOG` | Explicit secure JSONL path override |
 | `POSEVISION_API_HOST` / `POSEVISION_API_PORT` | Bind address when running `python api/server.py` |
+| `POSEVISION_ESP32_STREAM_URL` | Default MJPEG URL for `/hardware/stream` and tooling |
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
@@ -265,6 +315,16 @@ Environment overrides:
 | `/nodes` | GET | Simulated distributed node status |
 | `/ipfs/{cid}` | GET | Fetch encrypted metadata payload by CID |
 | `/tamper/simulate` | POST | Intentionally modify a block for tamper-detection testing |
+| `/security/status` | GET | Hardware tamper monitor status (when wired) |
+| `/hardware/status` | GET | Edge snapshot + telemetry registration |
+| `/hardware/sensors` | GET | Last ESP32 telemetry JSON (when registered) |
+| `/hardware/stream` | GET | Configured ESP32 stream URL hint |
+| `/hardware/tamper` | GET | Combined sensor / hardware tamper flags |
+| `/hardware/reset` | POST | Clear telemetry store snapshot |
+| `/hardware/telemetry-ingest` | POST | Push JSON into registered telemetry store |
+| `/hardware/live-events` | GET | Placeholder for dashboard polling |
+| WebSocket `/ws/telemetry` | — | ~1 Hz telemetry JSON (for future dashboards) |
+| WebSocket `/ws/live-events` | — | Reserved live-event hook |
 
 Example:
 

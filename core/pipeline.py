@@ -1,4 +1,9 @@
-"""Edge vision pipeline: dual YOLO inference, association, tripwire, posture."""
+"""Edge vision pipeline: dual YOLO inference, association, tripwire, posture.
+
+Frames may originate from a local webcam, video file, or ESP32-CAM MJPEG
+(``scripts/webcam_pipeline.py --source esp32cam``); capture/reconnect lives in
+``core.stream_capture`` / ``core.runner`` — inference and PrivacyGuard paths are unchanged.
+"""
 
 from __future__ import annotations
 

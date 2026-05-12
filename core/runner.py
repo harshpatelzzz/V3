@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
@@ -107,6 +107,101 @@ def setup_hardware_monitor(
     return monitor
 
 
+def setup_esp32_sensor_stack(
+    config: Dict[str, Any],
+    project_root: Path,
+    event_engine: EventEngine,
+    vpap: Optional[Union[VPAPLogger, SecureLogger]],
+    stop_flag: threading.Event,
+) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
+    """
+    Optional ESP32 JSON telemetry → tamper-evident log (no zeroization unless configured).
+
+    Returns ``(telemetry_store, sensor_daemon_thread, tamper_bridge_thread)``.
+    """
+    cfg = config.get("esp32_telemetry") or {}
+    if not cfg.get("enabled", False):
+        return None, None, None
+
+    from hardware.hardware_monitor import Esp32TelemetryTamperBridge, TelemetryThresholds
+    from hardware.sensor_daemon import SensorDaemon
+    from hardware.telemetry_store import TelemetryStore
+
+    store = TelemetryStore()
+    thr = cfg.get("thresholds") or {}
+    thresholds = TelemetryThresholds(
+        temp_max_c=float(thr.get("temp_max_c", 55.0)),
+        distance_min_mm=float(thr.get("distance_min_mm", 50.0)),
+        distance_max_mm=float(thr.get("distance_max_mm", 8000.0)),
+        light_trigger_above=(
+            float(thr["light_trigger_above"]) if thr.get("light_trigger_above") is not None else None
+        ),
+        orientation_delta_deg=float(thr.get("orientation_delta_deg", 35.0)),
+    )
+
+    tlog = _get_tamper_logger(project_root)
+
+    def on_sensor_tamper(reason: str, snap: Dict[str, Any]) -> None:
+        from datetime import datetime, timezone
+
+        ts = datetime.now(timezone.utc).isoformat()
+        tel = {k: v for k, v in snap.items() if not str(k).startswith("_")}
+        observation: Dict[str, Any] = {
+            "timestamp": ts,
+            "bbox": [0.0, 0.0, 0.0, 0.0],
+            "ppe": {"helmet": False, "vest": False},
+            "posture": "Unknown",
+            "intrusion": False,
+            "telemetry": tel,
+            "tamper_reason": reason,
+        }
+        event_engine.emit_tamper_event({**observation, "source": "esp32_sensors"})
+        if vpap is not None:
+            rec = normalize_event_record(
+                alert_type="TAMPER_DETECTED",
+                person_id=-1,
+                observation=observation,
+            )
+            vpap.append_forced(rec)
+        tlog.critical("ESP32 telemetry tamper [%s]", reason)
+        if bool(cfg.get("halt_pipeline_on_tamper", False)):
+            stop_flag.set()
+        if bool(cfg.get("trigger_zeroization", False)):
+            from security.zeroization import full_zeroization
+
+            zero_cfg = config.get("zeroization", {})
+            full_zeroization(
+                project_root=project_root,
+                log_dir=zero_cfg.get("log_dir", "logs/"),
+                delete_models=bool(zero_cfg.get("delete_models", False)),
+                shutdown_on_tamper=bool(zero_cfg.get("shutdown_on_tamper", False)),
+                volatile_store=None,
+            )
+
+    daemon: Optional[SensorDaemon] = None
+    port = cfg.get("serial_port")
+    poll_url = cfg.get("http_poll_url")
+    if port or poll_url:
+        daemon = SensorDaemon(
+            store,
+            serial_port=str(port) if port else None,
+            baudrate=int(cfg.get("baudrate", 115200)),
+            http_poll_url=str(poll_url) if poll_url else None,
+            poll_interval_s=float(cfg.get("poll_interval_s", 0.5)),
+        )
+        daemon.start()
+
+    bridge = Esp32TelemetryTamperBridge(
+        store,
+        thresholds,
+        on_sensor_tamper,
+        poll_interval_s=float(cfg.get("eval_interval_s", 0.15)),
+        latch=bool(cfg.get("latch_tamper", True)),
+    )
+    bridge.start()
+    return store, daemon, bridge
+
+
 def run_edge_loop(
     cap: cv2.VideoCapture,
     pipeline: EdgeVisionPipeline,
@@ -121,6 +216,10 @@ def run_edge_loop(
     logger: Optional[logging.Logger] = None,
     config: Optional[Dict[str, Any]] = None,
     project_root: Optional[Path] = None,
+    telemetry_store: Optional[Any] = None,
+    esp32_daemon: Optional[Any] = None,
+    esp32_tamper_bridge: Optional[Any] = None,
+    target_fps: Optional[float] = None,
 ) -> None:
     """
     Read frames until stream ends, user presses ``q``, or tamper is detected.
@@ -142,6 +241,32 @@ def run_edge_loop(
             stop_flag=stop_flag,
         )
 
+    if (
+        telemetry_store is None
+        and esp32_daemon is None
+        and esp32_tamper_bridge is None
+        and config is not None
+        and project_root is not None
+    ):
+        ts, dm, br = setup_esp32_sensor_stack(
+            config=config,
+            project_root=project_root,
+            event_engine=event_engine,
+            vpap=vpap,
+            stop_flag=stop_flag,
+        )
+        telemetry_store, esp32_daemon, esp32_tamper_bridge = ts, dm, br
+        if telemetry_store is not None:
+            try:
+                from hardware.registry import register_live_hardware
+
+                stream_u = ""
+                cam = (config.get("camera") or {}).get("esp32_stream_url") or ""
+                stream_u = str(cam)
+                register_live_hardware(telemetry_store, stream_url=stream_u)
+            except Exception:
+                pass
+
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps_cap = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -154,25 +279,37 @@ def run_edge_loop(
             export_path = candidate
 
     writer: Optional[cv2.VideoWriter] = None
-    if export_path is not None:
-        export_path.parent.mkdir(parents=True, exist_ok=True)
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(
-            str(export_path),
-            fourcc,
-            float(fps_cap),
-            (width, height),
-        )
+    writer_pending_path: Optional[Path] = export_path
 
     frame_index = 0
     t_prev = time.perf_counter()
     fps_smooth = 0.0
+    stream_http = hasattr(cap, "url")
 
     try:
         while not stop_flag.is_set():
+            t_frame_start = time.perf_counter()
             ret, frame = cap.read()
-            if not ret:
+            if not ret or frame is None:
+                if stream_http:
+                    log.warning("Stream frame unavailable — retrying")
+                    time.sleep(0.05)
+                    continue
                 break
+
+            fh, fw = frame.shape[0], frame.shape[1]
+            if width <= 0 or height <= 0:
+                width, height = fw, fh
+            if writer is None and writer_pending_path is not None:
+                writer_pending_path.parent.mkdir(parents=True, exist_ok=True)
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                writer = cv2.VideoWriter(
+                    str(writer_pending_path),
+                    fourcc,
+                    float(fps_cap),
+                    (fw, fh),
+                )
+                writer_pending_path = None
 
             t_now = time.perf_counter()
             dt = t_now - t_prev
@@ -207,7 +344,26 @@ def run_edge_loop(
                         vpap.append(payload)
 
             vis = result.annotated_bgr.copy()
+            tel_snap = telemetry_store.snapshot() if telemetry_store is not None else {}
+            chain_tip = ""
+            if vpap is not None:
+                try:
+                    chain_tip = str(getattr(vpap, "prev_hash", "") or "")[:16]
+                except Exception:
+                    chain_tip = ""
+
+            deb_summary = ""
+            if deb:
+                deb_summary = f"{deb[-1].kind.value}"
+
             _draw_fps(vis, fps_smooth)
+            _draw_edge_hud(
+                vis,
+                structured_events=result.structured_events,
+                telemetry_snapshot=tel_snap,
+                blockchain_tip=chain_tip,
+                debounced_hint=deb_summary,
+            )
 
             if writer is not None:
                 writer.write(vis)
@@ -219,10 +375,27 @@ def run_edge_loop(
 
             frame_index += 1
 
+            if target_fps is not None and target_fps > 0:
+                elapsed = time.perf_counter() - t_frame_start
+                slot = 1.0 / float(target_fps)
+                if elapsed < slot:
+                    time.sleep(slot - elapsed)
+
         if stop_flag.is_set():
             log.critical("Pipeline halted by tamper detection")
 
     finally:
+        if esp32_tamper_bridge is not None:
+            try:
+                esp32_tamper_bridge.stop()
+            except Exception:
+                pass
+        if esp32_daemon is not None:
+            try:
+                esp32_daemon.stop()
+                esp32_daemon.join(timeout=3.0)
+            except Exception:
+                pass
         if hw_monitor is not None:
             hw_monitor.stop()
         if writer is not None:
@@ -244,5 +417,55 @@ def _draw_fps(frame: np.ndarray, fps: float) -> None:
         2,
         cv2.LINE_AA,
     )
+
+
+def _draw_edge_hud(
+    frame: np.ndarray,
+    *,
+    structured_events: List[Dict[str, Any]],
+    telemetry_snapshot: Dict[str, Any],
+    blockchain_tip: str,
+    debounced_hint: str,
+) -> None:
+    h, w = frame.shape[:2]
+    intrusion_any = any(bool(e.get("intrusion")) for e in structured_events)
+    ppe_bits: List[str] = []
+    for e in structured_events:
+        ppe = e.get("ppe") or {}
+        pid = int(e.get("person_id", -1))
+        hs = "H+" if ppe.get("helmet") else "H-"
+        vs = "V+" if ppe.get("vest") else "V-"
+        ppe_bits.append(f"P{pid}:{hs}{vs}")
+    ppe_line = " ".join(ppe_bits) if ppe_bits else "PPE: —"
+
+    posture_line = ""
+    if structured_events:
+        posture_line = " | ".join(
+            f"P{int(e.get('person_id', -1))}:{e.get('posture', '?')}" for e in structured_events[:4]
+        )
+
+    tel_tamper = telemetry_snapshot.get("tamper")
+    lines = [
+        f"Intrusion: {'YES' if intrusion_any else 'no'} | {ppe_line}",
+        posture_line[: max(1, w // 6)],
+        f"Blockchain tip: {blockchain_tip or '—'} | Alert: {debounced_hint or '—'}",
+        f"Sensors tamper: {tel_tamper} | link {'OK' if telemetry_snapshot.get('_connected') else '—'}",
+    ]
+
+    y0 = h - 22 * len(lines) - 8
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        y = y0 + i * 22
+        cv2.putText(
+            frame,
+            line[:180],
+            (12, max(40, y)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (220, 240, 255),
+            1,
+            cv2.LINE_AA,
+        )
 
 

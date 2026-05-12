@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
 import yaml
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from hardware.registry import get_registered_store, get_registered_stream_url
 from security.attestation import generate_attestation_report
 from security.logger import SecureLogger, VPAPLogger
 from security.verification import verify_chain_detail
@@ -201,6 +203,111 @@ def security_status() -> Dict[str, Any]:
 @app.get("/health")
 def health() -> Dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/hardware/status")
+def hardware_status() -> Dict[str, Any]:
+    """Combined edge snapshot: VPAP tip hash, optional ESP32 telemetry registration."""
+    vp = get_vpap()
+    tip = ""
+    try:
+        tip = str(getattr(vp, "prev_hash", "") or "")
+    except Exception:
+        tip = ""
+    store = get_registered_store()
+    env_stream = os.environ.get("POSEVISION_ESP32_STREAM_URL", "")
+    return {
+        "prev_hash_prefix": tip[:24],
+        "telemetry_registered": store is not None,
+        "stream_url_configured": bool(get_registered_stream_url() or env_stream),
+        "websocket_hooks": ["/ws/telemetry", "/ws/live-events"],
+    }
+
+
+@app.get("/hardware/sensors")
+def hardware_sensors() -> Dict[str, Any]:
+    store = get_registered_store()
+    if store is None:
+        return {"connected": False, "last": {}}
+    snap = store.snapshot()
+    return {"connected": bool(snap.get("_connected")), "last": snap}
+
+
+@app.get("/hardware/stream")
+def hardware_stream() -> Dict[str, str]:
+    env_u = os.environ.get("POSEVISION_ESP32_STREAM_URL", "")
+    reg = get_registered_stream_url()
+    url = env_u or reg
+    return {"stream_url": url, "hint": "OpenCV captures MJPEG from this HTTP URL (ESP32-CAM). "}
+
+
+@app.get("/hardware/tamper")
+def hardware_tamper() -> Dict[str, Any]:
+    sec = security_status()
+    store = get_registered_store()
+    tel_tamper = None
+    if store is not None:
+        tel_tamper = store.snapshot().get("tamper")
+    return {
+        "hardware_monitor": sec,
+        "sensor_telemetry_tamper": tel_tamper,
+    }
+
+
+@app.post("/hardware/reset")
+def hardware_reset() -> Dict[str, str]:
+    store = get_registered_store()
+    if store is not None:
+        store.reset()
+    return {"status": "ok"}
+
+
+@app.post("/hardware/telemetry-ingest")
+def hardware_telemetry_ingest(body: Dict[str, Any]) -> Dict[str, str]:
+    """Push JSON sensor samples into the registered :class:`TelemetryStore` (edge daemon)."""
+    store = get_registered_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="telemetry store not registered")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON object required")
+    store.update(body)
+    return {"status": "ok"}
+
+
+@app.get("/hardware/live-events")
+def hardware_live_events(limit: int = 50) -> Dict[str, Any]:
+    """Reserved JSON feed for dashboard polling (populate via future event bus)."""
+    _ = limit
+    return {"events": [], "note": "Wire EventEngine.recent_events here when wiring dashboard."}
+
+
+@app.websocket("/ws/telemetry")
+async def ws_telemetry(ws: WebSocket) -> None:
+    await ws.accept()
+    try:
+        while True:
+            store = get_registered_store()
+            payload: Dict[str, Any] = {"telemetry": {}}
+            if store is not None:
+                payload["telemetry"] = store.snapshot()
+            payload["stream_url"] = os.environ.get("POSEVISION_ESP32_STREAM_URL", get_registered_stream_url())
+            await ws.send_json(payload)
+            await asyncio.sleep(1.0)
+    except WebSocketDisconnect:
+        return
+
+
+@app.websocket("/ws/live-events")
+async def ws_live_events(ws: WebSocket) -> None:
+    """Placeholder stream hook for future annotated-frame metadata (no MJPEG binary here)."""
+    await ws.accept()
+    try:
+        await ws.send_json({"topic": "live-events", "schema": "reserved"})
+        while True:
+            await asyncio.sleep(5.0)
+            await ws.send_json({"heartbeat": True})
+    except WebSocketDisconnect:
+        return
 
 
 def main() -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Deque, Dict, List, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 
 class HighLevelEvent(str, Enum):
@@ -77,17 +77,20 @@ class EventEngine:
 
         return emitted
 
-    def emit_tamper_event(self) -> DebouncedEvent:
+    def emit_tamper_event(self, extra: Optional[Dict[str, Any]] = None) -> DebouncedEvent:
         """Emit an unconditional TAMPER_DETECTED event (bypasses debounce)."""
         from datetime import datetime, timezone
 
+        payload: Dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "source": "hardware_monitor",
+        }
+        if extra:
+            payload.update(extra)
         ev = DebouncedEvent(
             kind=HighLevelEvent.TAMPER_DETECTED,
             person_id=-1,
-            payload={
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "source": "hardware_monitor",
-            },
+            payload=payload,
         )
         self._events.append(ev)
         return ev

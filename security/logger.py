@@ -125,7 +125,7 @@ def normalize_event_record(
     bbox = observation.get("bbox")
     if not isinstance(bbox, list) or len(bbox) != 4:
         bbox = [0.0, 0.0, 0.0, 0.0]
-    return {
+    rec: Dict[str, Any] = {
         "timestamp": str(observation.get("timestamp", "")),
         "person_id": int(person_id),
         "bbox": [float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])],
@@ -137,6 +137,11 @@ def normalize_event_record(
         "intrusion": bool(observation.get("intrusion", False)),
         "alert_type": str(alert_type),
     }
+    if "telemetry" in observation:
+        rec["telemetry"] = observation.get("telemetry")
+    if observation.get("tamper_reason") is not None:
+        rec["tamper_reason"] = observation.get("tamper_reason")
+    return rec
 
 
 class SecureLogger:
